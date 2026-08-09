@@ -19,13 +19,71 @@ use clap::Parser;
 use image::{io::Reader, GenericImageView, Pixel};
 use std::{
     fs,
-    io::Write,
+    io::{self, Write},
     process::{exit, Command, Stdio},
-    str::FromStr,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
 use walkdir::WalkDir;
+
+/// Whether the terminal is currently in the modified playback state
+/// (cursor hidden, line wrap disabled). Used so restore is idempotent
+/// across Drop / Ctrl+C / panic.
+static TERMINAL_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard: on enter, hide cursor and disable wrap; on drop, always restore.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Self {
+        {
+            let mut out = io::stdout();
+            // clear screen, home, hide cursor, disable line wrap
+            let _ = write!(out, "\x1B[2J\x1B[H\x1B[?25l\x1B[?7l");
+            let _ = out.flush();
+        }
+        TERMINAL_DIRTY.store(true, Ordering::SeqCst);
+        install_emergency_restore_hooks();
+        TerminalGuard
+    }
+
+    /// Restore cursor / line wrap and clear the screen. Safe to call multiple times.
+    fn restore() {
+        if !TERMINAL_DIRTY.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let mut out = io::stdout();
+        // re-enable wrap, show cursor, home + clear
+        let _ = write!(out, "\x1B[?7h\x1B[?25h\x1B[H\x1B[2J");
+        let _ = out.flush();
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        Self::restore();
+    }
+}
+
+fn install_emergency_restore_hooks() {
+    // Ctrl+C / SIGINT: restore terminal then exit (Drop would not run on signal).
+    let _ = ctrlc::set_handler(|| {
+        TerminalGuard::restore();
+        // 130 = 128 + SIGINT
+        exit(130);
+    });
+
+    // Panic path: restore before the default panic hook prints.
+    static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+    if !PANIC_HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            TerminalGuard::restore();
+            previous(info);
+        }));
+    }
+}
 
 /*
 const CHARS: [char; 13] = [
@@ -142,14 +200,10 @@ fn get_frame_rate(video: &str) -> Option<u32> {
 }
 
 fn display_loop(cache_dir: &str, width: u32, height: u32, frame_rate: u32) {
-    let mut frame_buffer = String::with_capacity((height + (width * height)) as usize);
+    // Hides cursor / disables wrap; restores on normal return, Ctrl+C, or panic.
+    let _terminal = TerminalGuard::enter();
 
-    // 清空屏幕并移动到左上角
-    print!("\x1B[2J\x1B[H");
-    // 隐藏光标
-    print!("\x1B[?25l");
-    // 禁用行包装
-    print!("\x1B[?7l");
+    let mut frame_buffer = String::with_capacity((height + (width * height)) as usize);
 
     let mut frame_files: Vec<_> = WalkDir::new(cache_dir)
         .into_iter()
@@ -187,11 +241,7 @@ fn display_loop(cache_dir: &str, width: u32, height: u32, frame_rate: u32) {
         std::io::stdout().flush().unwrap();
         thread::sleep(Duration::from_micros((1000000 / frame_rate) as u64));
     }
-
-    // 恢复终端设置
-    print!("\x1B[?7h"); // 重新启用行包装
-    print!("\x1B[?25h"); // 显示光标
-    print!("\x1B[H\x1B[2J"); // 清屏并回到开始位置
+    // TerminalGuard::drop restores cursor / wrap / screen
 }
 
 // TODO make this less dumb
@@ -211,9 +261,4 @@ fn get_pixel_char(luminosity: u8) -> char {
         220..=241 => '$',
         _ => '@',
     }
-}
-
-fn clear_screen() {
-    // 使用移动光标到开始位置代替完全清屏
-    print!("\x1B[H");
 }
