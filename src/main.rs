@@ -31,22 +31,31 @@ use std::{
 static TERMINAL_DIRTY: AtomicBool = AtomicBool::new(false);
 /// 记录用户是否触发中断，供播放循环和解码线程尽快退出
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// 预编码帧缓冲上限，约 2 秒 120fps 帧量以平滑解码抖动
+/// 预解码帧缓冲上限，约 2 秒 120fps 帧量以平滑解码抖动
 const PREFETCH_FRAMES: usize = 240; // 2s @ 120fps
 /// 灰度值到 ASCII 字符的查找表
 const LUMA_LUT: [u8; 256] = build_luma_lut();
+/// 灰度值到 ANSI 256 色 26 级标准灰阶色号的查找表
+const GRAY256_LUT: [u8; 256] = build_gray256_lut();
 /// 单个终端字符格的典型高宽比（高度约为宽度的 2 倍）
 const CELL_HEIGHT_TO_WIDTH: f64 = 2.0; // 等宽字体近似 1:2 网格
-/// 六分块格内色差低于此阈值时按纯色处理，消除压缩噪点并省带宽
-const FLAT_CELL_TOLERANCE: u8 = 4; // 灰度极差阈值
+/// 格内灰度极差低于此阈值时按纯色处理，滤除压缩噪点并省带宽
+const FLAT_CELL_TOLERANCE: u8 = 6; // 灰度极差阈值
+/// ANSI 256 色纯黑与纯白色号
+const ANSI_BLACK: u8 = 16; // RGB(0,0,0)
+const ANSI_WHITE: u8 = 231; // RGB(255,255,255)
+/// 2x2 四分块对称归一后的 8 个基本平面标准块字符（0 个非 BMP 字符）
+const QUADRANT_CHARS: [char; 8] = [' ', '\u{2598}', '\u{259D}', '\u{2580}', '\u{2596}', '\u{258C}', '\u{259E}', '\u{259B}'];
 
-/// 终端渲染模式，控制每字符格的子像素密度与着色方式
+/// 终端渲染模式，控制每字符格的子像素密度与字符集
 #[derive(Copy, Clone, ValueEnum)]
 enum RenderMode {
-    /// 2x3 Unicode 六分块配 24 位真彩色抗锯齿（Rex GPU 原生自绘）
-    Sextant,
-    /// 1x2 Unicode 半块配 24 位真彩色
+    /// 2x2 基本平面四分块配 26 级灰度（兼顾清晰度与 Rex 高帧率流畅度）
+    Quadrant,
+    /// 1x2 基本平面半块配 26 级灰度
     Half,
+    /// 2x3 扩展六分块配 26 级灰度（含非 BMP 字符）
+    Sextant,
     /// 1x1 经典纯 ASCII 字符
     Ascii,
 }
@@ -55,8 +64,9 @@ impl RenderMode {
     /// 返回单个终端字符格在横纵方向承载的子像素数
     fn subpixel_scale(self) -> (u32, u32) {
         match self {
-            RenderMode::Sextant => (2, 3),
+            RenderMode::Quadrant => (2, 2),
             RenderMode::Half => (1, 2),
+            RenderMode::Sextant => (2, 3),
             RenderMode::Ascii => (1, 1),
         }
     }
@@ -78,18 +88,12 @@ struct CanvasLayout {
     offset_row: usize,
 }
 
-/// 单帧按行切分后的预编码终端字节数据，便于主线程零拷贝增量比对
-struct EncodedFrame {
-    data: Vec<u8>,
-    row_ends: Vec<usize>,
-}
-
-impl EncodedFrame {
-    /// 按行号取出该行已编码的字节切片
-    fn row(&self, idx: usize) -> &[u8] {
-        let start = if idx == 0 { 0 } else { self.row_ends[idx - 1] };
-        &self.data[start..self.row_ends[idx]]
-    }
+/// 终端单个字符格的展示状态，用于帧间单元格级增量比对
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct Cell {
+    ch: char,
+    fg: u8,
+    bg: u8,
 }
 
 /// 守护终端播放状态，在正常退出、中断或异常时恢复现场
@@ -101,7 +105,7 @@ impl TerminalGuard {
         {
             let mut out = io::stdout();
             // 启用备用屏、设纯黑背景并清屏、隐藏光标、关闭自动换行
-            let _ = write!(out, "\x1B[?1049h\x1B[48;2;0;0;0m\x1B[2J\x1B[H\x1B[?25l\x1B[?7l");
+            let _ = write!(out, "\x1B[?1049h\x1B[48;5;16m\x1B[2J\x1B[H\x1B[?25l\x1B[?7l");
             let _ = out.flush();
         }
         TERMINAL_DIRTY.store(true, Ordering::SeqCst);
@@ -150,7 +154,7 @@ fn install_emergency_restore_hooks() {
 
 /// 命令行参数定义
 #[derive(Parser)]
-#[command(version = "0.3.0", author = "Pascal Puffke <pascal@pascalpuffke.de>")]
+#[command(version = "0.4.0", author = "Pascal Puffke <pascal@pascalpuffke.de>")]
 struct Opts {
     /// 保留旧参数以兼容既有命令调用，管道模式不再落盘写缓存
     #[arg(short, long, help = "Deprecated: frames are streamed via ffmpeg pipe")]
@@ -183,15 +187,15 @@ struct Opts {
         help = "Playback frame rate [default: input video FPS, or 30 should ffprobe fail]"
     )]
     fps: Option<f64>,
-    /// 渲染模式，默认使用 2x3 六分块真彩色以在 Rex 下获得最高字符清晰度
-    #[arg(short, long, value_enum, default_value_t = RenderMode::Sextant)]
+    /// 渲染模式，默认使用 2x2 标准四分块以在 Rex 下兼顾高清晰度与 120fps 流畅度
+    #[arg(short, long, value_enum, default_value_t = RenderMode::Quadrant)]
     mode: RenderMode,
     /// 强行铺满终端窗口而不保持视频原始宽高比
     #[arg(long, default_value_t = false)]
     stretch: bool,
 }
 
-/// 解析参数、计算画布排版、启动流式解码编码并按目标帧率播放
+/// 解析参数、计算画布排版、启动流式解码并按目标帧率播放
 fn main() {
     let opts = Opts::parse();
     // 一次性探测视频原始宽高和标称帧率
@@ -217,13 +221,13 @@ fn main() {
     let pix_w = layout.cols as u32 * sx;
     let pix_h = layout.rows as u32 * sy;
 
-    // 启动后台线程：从 ffmpeg 管道读灰度帧并直接预编码为终端字节行
-    let (tx, rx) = mpsc::sync_channel::<EncodedFrame>(PREFETCH_FRAMES);
+    // 启动后台线程：从 ffmpeg 管道读灰度帧并转换为字符格数组送入缓冲通道
+    let (tx, rx) = mpsc::sync_channel::<Vec<Cell>>(PREFETCH_FRAMES);
     let child = spawn_ffmpeg_decoder(&opts.input, pix_w, pix_h);
     let mode = opts.mode;
-    let decoder = thread::spawn(move || decode_and_encode_frames(child, layout, mode, tx));
+    let decoder = thread::spawn(move || decode_cells(child, layout, mode, tx));
 
-    // 主线程接管终端并按精确时钟增量输出每一帧
+    // 主线程接管终端并按精确时钟执行单元格级增量渲染
     play_stream(rx, layout, fps);
 
     // 通知后台线程结束并回收 ffmpeg 子进程
@@ -308,12 +312,12 @@ fn spawn_ffmpeg_decoder(file_name: &str, width: u32, height: u32) -> Child {
         })
 }
 
-/// 从 ffmpeg 管道读取灰度帧，在后台线程完成字符/颜色编码后推入队列
-fn decode_and_encode_frames(
+/// 从 ffmpeg 管道读取灰度帧，在后台线程转换为字符格网格后推入队列
+fn decode_cells(
     mut child: Child,
     layout: CanvasLayout,
     mode: RenderMode,
-    tx: mpsc::SyncSender<EncodedFrame>,
+    tx: mpsc::SyncSender<Vec<Cell>>,
 ) {
     let (sx, sy) = mode.subpixel_scale();
     let pix_w = layout.cols * sx as usize;
@@ -333,13 +337,14 @@ fn decode_and_encode_frames(
         if reader.read_exact(&mut raw).is_err() {
             break;
         }
-        // 按所选模式把灰度帧编码为每行自包含的 ANSI 字节流
-        let encoded = match mode {
-            RenderMode::Sextant => encode_sextant_frame(&raw, layout.cols, layout.rows),
-            RenderMode::Half => encode_half_frame(&raw, layout.cols, layout.rows),
-            RenderMode::Ascii => encode_ascii_frame(&raw, layout.cols, layout.rows),
+        // 按渲染模式将灰度图像转换为终端字符格数组
+        let cells = match mode {
+            RenderMode::Quadrant => build_quadrant_cells(&raw, layout.cols, layout.rows),
+            RenderMode::Half => build_half_cells(&raw, layout.cols, layout.rows),
+            RenderMode::Sextant => build_sextant_cells(&raw, layout.cols, layout.rows),
+            RenderMode::Ascii => build_ascii_cells(&raw, layout.cols, layout.rows),
         };
-        if tx.send(encoded).is_err() {
+        if tx.send(cells).is_err() {
             break;
         }
     }
@@ -385,65 +390,28 @@ fn probe_video_meta(video: &str) -> Option<VideoMeta> {
     })
 }
 
-/// 将灰度帧编码为 2x3 Unicode 六分块 + 24 位真彩色字节行
-fn encode_sextant_frame(raw: &[u8], cols: usize, rows: usize) -> EncodedFrame {
+/// 将灰度帧转换为 2x2 基本平面四分块网格（仅使用 8 个标准 BMP 块字形）
+fn build_quadrant_cells(raw: &[u8], cols: usize, rows: usize) -> Vec<Cell> {
     let pix_w = cols * 2;
-    let mut data = Vec::with_capacity(rows * cols * 4);
-    let mut row_ends = Vec::with_capacity(rows);
+    let mut cells = Vec::with_capacity(cols * rows);
 
     for r in 0..rows {
-        // 每行独立追踪前景色和背景色，保证行级增量跳写时绝不串色
-        let mut cur_fg: Option<u8> = None;
-        let mut cur_bg: Option<u8> = None;
-        let y0 = (r * 3) * pix_w;
-        let y1 = (r * 3 + 1) * pix_w;
-        let y2 = (r * 3 + 2) * pix_w;
-
+        let y0 = (r * 2) * pix_w;
+        let y1 = (r * 2 + 1) * pix_w;
         for c in 0..cols {
             let x = c * 2;
-            let p = [
-                raw[y0 + x],
-                raw[y0 + x + 1],
-                raw[y1 + x],
-                raw[y1 + x + 1],
-                raw[y2 + x],
-                raw[y2 + x + 1],
-            ];
-            let (mask, fg, bg) = cluster_sextant_cell(p);
-
-            if mask == 0 {
-                // 纯色格只需对齐背景色并输出空格，避免不必要的前景色切换
-                if cur_bg != Some(bg) {
-                    push_sgr_gray(&mut data, None, Some(bg));
-                    cur_bg = Some(bg);
-                }
-                data.push(b' ');
-            } else {
-                let need_fg = if cur_fg != Some(fg) { Some(fg) } else { None };
-                let need_bg = if cur_bg != Some(bg) { Some(bg) } else { None };
-                if need_fg.is_some() || need_bg.is_some() {
-                    push_sgr_gray(&mut data, need_fg, need_bg);
-                    if let Some(v) = need_fg {
-                        cur_fg = Some(v);
-                    }
-                    if let Some(v) = need_bg {
-                        cur_bg = Some(v);
-                    }
-                }
-                let mut utf8 = [0u8; 4];
-                data.extend_from_slice(sextant_char(mask).encode_utf8(&mut utf8).as_bytes());
-            }
+            let p = [raw[y0 + x], raw[y0 + x + 1], raw[y1 + x], raw[y1 + x + 1]];
+            cells.push(cluster_quadrant_cell(p));
         }
-        row_ends.push(data.len());
     }
 
-    EncodedFrame { data, row_ends }
+    cells
 }
 
-/// 对六分块内 6 个灰度像素做全局最优 1D 二聚类，返回位图掩码及前景/背景灰度
+/// 对四分块内 4 个灰度像素做全局最优 1D 二聚类，并对称归一到 8 个标准块字形
 #[inline]
-fn cluster_sextant_cell(p: [u8; 6]) -> (u8, u8, u8) {
-    // 统计极值与总和，极差很小直接合并为纯色格
+fn cluster_quadrant_cell(p: [u8; 4]) -> Cell {
+    // 统计极值与总和，极差很小时直接合并为纯色空格
     let mut min_v = p[0];
     let mut max_v = p[0];
     let mut sum: u32 = p[0] as u32;
@@ -457,36 +425,36 @@ fn cluster_sextant_cell(p: [u8; 6]) -> (u8, u8, u8) {
         sum += v as u32;
     }
     if max_v - min_v <= FLAT_CELL_TOLERANCE {
-        return (0, 0, ((sum + 3) / 6) as u8);
+        let bg = GRAY256_LUT[((sum + 2) / 4) as usize];
+        return Cell { ch: ' ', fg: 0, bg };
     }
 
-    // 对 6 个像素排序并在 5 个切分点中找组内方差最小的阈值
+    // 对 4 个像素排序并在 3 个切分点中找组内方差最小的阈值
     let mut sorted = p;
     sorted.sort_unstable();
 
-    // 各切分权重满足 360 / (k * (6 - k))，用纯整数避免浮点除法
-    const INV_WEIGHTS: [u64; 5] = [72, 45, 40, 45, 72]; // 360 / [5, 8, 9, 8, 5]
+    // 各切分权重满足 12 / (k * (4 - k))，用纯整数避免浮点运算
+    const INV_WEIGHTS: [u64; 3] = [4, 3, 4]; // 12 / [3, 4, 3]
     let total = sum as u64;
     let mut sum_lo: u64 = 0;
     let mut best_k: usize = 1;
     let mut best_score: u64 = 0;
 
-    for k in 1..6 {
+    for k in 1..4 {
         sum_lo += sorted[k - 1] as u64;
         if sorted[k - 1] == sorted[k] {
             continue;
         }
         let sum_hi = total - sum_lo;
-        // 最小化组内平方误差等价于最大化 (sum_lo^2 / k + sum_hi^2 / (6-k))
         let k64 = k as u64;
-        let score = (sum_lo * sum_lo * (6 - k64) + sum_hi * sum_hi * k64) * INV_WEIGHTS[k - 1];
+        let score = (sum_lo * sum_lo * (4 - k64) + sum_hi * sum_hi * k64) * INV_WEIGHTS[k - 1];
         if score > best_score {
             best_score = score;
             best_k = k;
         }
     }
 
-    // 按最优阈值生成 6 位位图并分别求暗组（背景）与亮组（前景）均值
+    // 生成 4 位位图并计算暗组（背景）与亮组（前景）映射色号
     let thresh = sorted[best_k - 1];
     let mut mask: u8 = 0;
     let mut lo_sum: u32 = 0;
@@ -506,15 +474,165 @@ fn cluster_sextant_cell(p: [u8; 6]) -> (u8, u8, u8) {
     }
 
     if hi_cnt == 0 || lo_cnt == 0 {
-        return (0, 0, ((sum + 3) / 6) as u8);
+        let bg = GRAY256_LUT[((sum + 2) / 4) as usize];
+        return Cell { ch: ' ', fg: 0, bg };
     }
 
-    let bg = ((lo_sum + lo_cnt / 2) / lo_cnt) as u8;
-    let fg = ((hi_sum + hi_cnt / 2) / hi_cnt) as u8;
+    let mut bg = GRAY256_LUT[((lo_sum + lo_cnt / 2) / lo_cnt) as usize];
+    let mut fg = GRAY256_LUT[((hi_sum + hi_cnt / 2) / hi_cnt) as usize];
     if fg == bg {
-        return (0, 0, bg);
+        return Cell { ch: ' ', fg: 0, bg };
     }
-    (mask, fg, bg)
+
+    // 对称翻转高半区掩码并交换前景色与背景色，把 16 种字形减半为 8 种
+    if mask >= 8 {
+        mask ^= 15;
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if mask == 0 {
+        return Cell { ch: ' ', fg: 0, bg };
+    }
+
+    Cell {
+        ch: QUADRANT_CHARS[mask as usize],
+        fg,
+        bg,
+    }
+}
+
+/// 将灰度帧转换为 1x2 半块网格（仅使用空格和上半块两个字符）
+fn build_half_cells(raw: &[u8], cols: usize, rows: usize) -> Vec<Cell> {
+    let mut cells = Vec::with_capacity(cols * rows);
+
+    for r in 0..rows {
+        let y0 = (r * 2) * cols;
+        let y1 = (r * 2 + 1) * cols;
+        for c in 0..cols {
+            let fg = GRAY256_LUT[raw[y0 + c] as usize];
+            let bg = GRAY256_LUT[raw[y1 + c] as usize];
+            if fg == bg {
+                cells.push(Cell { ch: ' ', fg: 0, bg });
+            } else {
+                cells.push(Cell { ch: '\u{2580}', fg, bg });
+            }
+        }
+    }
+
+    cells
+}
+
+/// 将灰度帧转换为 2x3 Unicode 六分块网格（按 26 级灰度聚类）
+fn build_sextant_cells(raw: &[u8], cols: usize, rows: usize) -> Vec<Cell> {
+    let pix_w = cols * 2;
+    let mut cells = Vec::with_capacity(cols * rows);
+
+    for r in 0..rows {
+        let y0 = (r * 3) * pix_w;
+        let y1 = (r * 3 + 1) * pix_w;
+        let y2 = (r * 3 + 2) * pix_w;
+        for c in 0..cols {
+            let x = c * 2;
+            let p = [
+                raw[y0 + x],
+                raw[y0 + x + 1],
+                raw[y1 + x],
+                raw[y1 + x + 1],
+                raw[y2 + x],
+                raw[y2 + x + 1],
+            ];
+            cells.push(cluster_sextant_cell(p));
+        }
+    }
+
+    cells
+}
+
+/// 对六分块内 6 个灰度像素做全局最优 1D 二聚类，并对称归一以减半字形数
+#[inline]
+fn cluster_sextant_cell(p: [u8; 6]) -> Cell {
+    let mut min_v = p[0];
+    let mut max_v = p[0];
+    let mut sum: u32 = p[0] as u32;
+    for &v in &p[1..] {
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+        sum += v as u32;
+    }
+    if max_v - min_v <= FLAT_CELL_TOLERANCE {
+        let bg = GRAY256_LUT[((sum + 3) / 6) as usize];
+        return Cell { ch: ' ', fg: 0, bg };
+    }
+
+    let mut sorted = p;
+    sorted.sort_unstable();
+
+    const INV_WEIGHTS: [u64; 5] = [72, 45, 40, 45, 72]; // 360 / [5, 8, 9, 8, 5]
+    let total = sum as u64;
+    let mut sum_lo: u64 = 0;
+    let mut best_k: usize = 1;
+    let mut best_score: u64 = 0;
+
+    for k in 1..6 {
+        sum_lo += sorted[k - 1] as u64;
+        if sorted[k - 1] == sorted[k] {
+            continue;
+        }
+        let sum_hi = total - sum_lo;
+        let k64 = k as u64;
+        let score = (sum_lo * sum_lo * (6 - k64) + sum_hi * sum_hi * k64) * INV_WEIGHTS[k - 1];
+        if score > best_score {
+            best_score = score;
+            best_k = k;
+        }
+    }
+
+    let thresh = sorted[best_k - 1];
+    let mut mask: u8 = 0;
+    let mut lo_sum: u32 = 0;
+    let mut lo_cnt: u32 = 0;
+    let mut hi_sum: u32 = 0;
+    let mut hi_cnt: u32 = 0;
+
+    for (i, &v) in p.iter().enumerate() {
+        if v > thresh {
+            mask |= 1 << i;
+            hi_sum += v as u32;
+            hi_cnt += 1;
+        } else {
+            lo_sum += v as u32;
+            lo_cnt += 1;
+        }
+    }
+
+    if hi_cnt == 0 || lo_cnt == 0 {
+        let bg = GRAY256_LUT[((sum + 3) / 6) as usize];
+        return Cell { ch: ' ', fg: 0, bg };
+    }
+
+    let mut bg = GRAY256_LUT[((lo_sum + lo_cnt / 2) / lo_cnt) as usize];
+    let mut fg = GRAY256_LUT[((hi_sum + hi_cnt / 2) / hi_cnt) as usize];
+    if fg == bg {
+        return Cell { ch: ' ', fg: 0, bg };
+    }
+
+    // 对称翻转高半区掩码并交换前景色与背景色，将字形种类减半
+    if mask >= 32 {
+        mask ^= 63;
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if mask == 0 {
+        return Cell { ch: ' ', fg: 0, bg };
+    }
+
+    Cell {
+        ch: sextant_char(mask),
+        fg,
+        bg,
+    }
 }
 
 /// 将 6 位六分块掩码映射到对应的 Unicode 字符（严格遵循 Unicode 13 标准）
@@ -532,75 +650,30 @@ fn sextant_char(mask: u8) -> char {
     }
 }
 
-/// 将灰度帧编码为 1x2 Unicode 半块（上半前景、下半背景）真彩色字节行
-fn encode_half_frame(raw: &[u8], cols: usize, rows: usize) -> EncodedFrame {
-    let mut data = Vec::with_capacity(rows * cols * 4);
-    let mut row_ends = Vec::with_capacity(rows);
-
-    for r in 0..rows {
-        let mut cur_fg: Option<u8> = None;
-        let mut cur_bg: Option<u8> = None;
-        let y0 = (r * 2) * cols;
-        let y1 = (r * 2 + 1) * cols;
-
-        for c in 0..cols {
-            let top = raw[y0 + c];
-            let bot = raw[y1 + c];
-
-            if top.abs_diff(bot) <= 2 {
-                // 上下灰度近似时输出纯色空格以省前景色转义
-                let bg = ((top as u16 + bot as u16 + 1) / 2) as u8;
-                if cur_bg != Some(bg) {
-                    push_sgr_gray(&mut data, None, Some(bg));
-                    cur_bg = Some(bg);
-                }
-                data.push(b' ');
-            } else {
-                let need_fg = if cur_fg != Some(top) { Some(top) } else { None };
-                let need_bg = if cur_bg != Some(bot) { Some(bot) } else { None };
-                if need_fg.is_some() || need_bg.is_some() {
-                    push_sgr_gray(&mut data, need_fg, need_bg);
-                    if let Some(v) = need_fg {
-                        cur_fg = Some(v);
-                    }
-                    if let Some(v) = need_bg {
-                        cur_bg = Some(v);
-                    }
-                }
-                data.extend_from_slice("▀".as_bytes());
-            }
-        }
-        row_ends.push(data.len());
+/// 将灰度帧转换为经典黑底白字 ASCII 字符网格
+fn build_ascii_cells(raw: &[u8], cols: usize, rows: usize) -> Vec<Cell> {
+    let mut cells = Vec::with_capacity(cols * rows);
+    for &px in raw {
+        let ch = LUMA_LUT[px as usize] as char;
+        let fg = if ch == ' ' { 0 } else { ANSI_WHITE };
+        cells.push(Cell {
+            ch,
+            fg,
+            bg: ANSI_BLACK,
+        });
     }
-
-    EncodedFrame { data, row_ends }
+    cells
 }
 
-/// 将灰度帧编码为经典单字节 ASCII 字符行
-fn encode_ascii_frame(raw: &[u8], cols: usize, rows: usize) -> EncodedFrame {
-    let mut data = Vec::with_capacity(rows * cols);
-    let mut row_ends = Vec::with_capacity(rows);
-
-    for r in 0..rows {
-        let start = r * cols;
-        for &px in &raw[start..start + cols] {
-            data.push(LUMA_LUT[px as usize]);
-        }
-        row_ends.push(data.len());
-    }
-
-    EncodedFrame { data, row_ends }
-}
-
-/// 按绝对时钟逐帧输出到终端，用同步刷新和行级增量更新保证高帧率流畅度
-fn play_stream(rx: mpsc::Receiver<EncodedFrame>, layout: CanvasLayout, frame_rate: f64) {
+/// 按绝对时钟逐帧输出，仅发送相对上一帧发生变化的单元格并用同步输出防撕裂
+fn play_stream(rx: mpsc::Receiver<Vec<Cell>>, layout: CanvasLayout, frame_rate: f64) {
     let _terminal = TerminalGuard::enter();
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
-    // 复用整帧输出缓冲与上一帧快照，降低高频分配开销
-    let mut out_buf: Vec<u8> = Vec::with_capacity(layout.rows * layout.cols * 4 + 64);
-    let mut prev_frame: Option<EncodedFrame> = None;
+    // 复用整帧输出缓冲与上一帧屏幕快照
+    let mut out_buf: Vec<u8> = Vec::with_capacity(layout.rows * layout.cols * 2 + 64);
+    let mut prev_frame: Option<Vec<Cell>> = None;
     let frame_period = Duration::from_secs_f64(1.0 / frame_rate);
     let mut start: Option<Instant> = None;
     let mut frame_idx: u64 = 0;
@@ -627,26 +700,73 @@ fn play_stream(rx: mpsc::Receiver<EncodedFrame>, layout: CanvasLayout, frame_rat
             continue;
         }
 
-        // 仅输出相对上一帧有变化的行，静止帧直接跳过以节省传输带宽
+        // 逐格比对差异，只对变化的局部片段移动光标、切换颜色并输出字符
         out_buf.clear();
         let mut changed = false;
+        let mut cur_fg: Option<u8> = None;
+        let mut cur_bg: Option<u8> = None;
+        let mut cur_pos: Option<(usize, usize)> = None;
+
         for r in 0..layout.rows {
-            let line = frame.row(r);
-            let unchanged = prev_frame
-                .as_ref()
-                .map(|prev| prev.row(r) == line)
-                .unwrap_or(false);
-            if unchanged {
-                continue;
+            let row_base = r * layout.cols;
+            for c in 0..layout.cols {
+                let idx = row_base + c;
+                let cell = frame[idx];
+                if let Some(prev) = prev_frame.as_deref() {
+                    if prev[idx] == cell {
+                        continue;
+                    }
+                }
+
+                if !changed {
+                    // 开启 DEC 2026 同步输出，让 Rex 原子刷新整帧避免撕裂
+                    out_buf.extend_from_slice(b"\x1B[?2026h");
+                    changed = true;
+                }
+
+                // 光标不连续时发绝对定位，连续相邻变化格则直接顺序写入
+                if cur_pos != Some((r, c)) {
+                    push_cursor_pos(&mut out_buf, layout.offset_row + r + 1, layout.offset_col + c + 1);
+                }
+
+                // 空格只需对齐背景色，块字符按需切换前景或背景色
+                if cell.ch == ' ' {
+                    if cur_bg != Some(cell.bg) {
+                        push_sgr_256(&mut out_buf, None, Some(cell.bg));
+                        cur_bg = Some(cell.bg);
+                    }
+                    out_buf.push(b' ');
+                } else {
+                    let need_fg = if cur_fg != Some(cell.fg) {
+                        Some(cell.fg)
+                    } else {
+                        None
+                    };
+                    let need_bg = if cur_bg != Some(cell.bg) {
+                        Some(cell.bg)
+                    } else {
+                        None
+                    };
+                    if need_fg.is_some() || need_bg.is_some() {
+                        push_sgr_256(&mut out_buf, need_fg, need_bg);
+                        if let Some(v) = need_fg {
+                            cur_fg = Some(v);
+                        }
+                        if let Some(v) = need_bg {
+                            cur_bg = Some(v);
+                        }
+                    }
+                    let mut utf8 = [0u8; 4];
+                    out_buf.extend_from_slice(cell.ch.encode_utf8(&mut utf8).as_bytes());
+                }
+
+                // 写入行末后清空追踪光标，避免受末列换行策略差异影响
+                cur_pos = if c + 1 < layout.cols {
+                    Some((r, c + 1))
+                } else {
+                    None
+                };
             }
-            if !changed {
-                // 开启 DEC 2026 同步输出，让 Rex 原子刷新整帧避免撕裂
-                out_buf.extend_from_slice(b"\x1B[?2026h");
-                changed = true;
-            }
-            // 用绝对行列定位写入该行，居中显示且不输出换行符以防滚屏
-            push_cursor_pos(&mut out_buf, layout.offset_row + r + 1, layout.offset_col + 1);
-            out_buf.extend_from_slice(line);
         }
 
         if changed {
@@ -659,28 +779,20 @@ fn play_stream(rx: mpsc::Receiver<EncodedFrame>, layout: CanvasLayout, frame_rat
     }
 }
 
-/// 写入 24 位真彩色灰度 SGR 转义序列，仅发出发生变化的前景或背景通道
+/// 写入 ANSI 256 色转义序列，仅发出发生变化的前景或背景通道
 #[inline]
-fn push_sgr_gray(buf: &mut Vec<u8>, fg: Option<u8>, bg: Option<u8>) {
+fn push_sgr_256(buf: &mut Vec<u8>, fg: Option<u8>, bg: Option<u8>) {
     buf.extend_from_slice(b"\x1B[");
-    if let Some(g) = fg {
-        buf.extend_from_slice(b"38;2;");
-        push_u8(buf, g);
-        buf.push(b';');
-        push_u8(buf, g);
-        buf.push(b';');
-        push_u8(buf, g);
+    if let Some(c) = fg {
+        buf.extend_from_slice(b"38;5;");
+        push_u8(buf, c);
         if bg.is_some() {
             buf.push(b';');
         }
     }
-    if let Some(g) = bg {
-        buf.extend_from_slice(b"48;2;");
-        push_u8(buf, g);
-        buf.push(b';');
-        push_u8(buf, g);
-        buf.push(b';');
-        push_u8(buf, g);
+    if let Some(c) = bg {
+        buf.extend_from_slice(b"48;5;");
+        push_u8(buf, c);
     }
     buf.push(b'm');
 }
@@ -727,6 +839,34 @@ fn push_usize(buf: &mut Vec<u8>, mut n: usize) {
     for i in (0..len).rev() {
         buf.push(digits[i]);
     }
+}
+
+/// 构建 0..=255 灰度到 26 级标准 ANSI 灰阶色号的最近邻查找表
+const fn build_gray256_lut() -> [u8; 256] {
+    let mut lut = [ANSI_BLACK; 256];
+    let mut v: usize = 0;
+    while v < 256 {
+        // 先比较纯黑 (0) 与纯白 (255)，再比较 232..=255 对应亮度 8 + 10*k
+        let mut best_code = ANSI_BLACK;
+        let mut best_dist = v;
+        if 255 - v < best_dist {
+            best_dist = 255 - v;
+            best_code = ANSI_WHITE;
+        }
+        let mut k: usize = 0;
+        while k < 24 {
+            let level = 8 + 10 * k;
+            let dist = if v >= level { v - level } else { level - v };
+            if dist < best_dist {
+                best_dist = dist;
+                best_code = (232 + k) as u8;
+            }
+            k += 1;
+        }
+        lut[v] = best_code;
+        v += 1;
+    }
+    lut
 }
 
 /// 构建 256 级灰度到 ASCII 密度字符的编译期查找表
