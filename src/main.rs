@@ -187,8 +187,8 @@ struct Opts {
         help = "Playback frame rate [default: input video FPS, or 30 should ffprobe fail]"
     )]
     fps: Option<f64>,
-    /// 渲染模式，默认使用 2x2 标准四分块以在 Rex 下兼顾高清晰度与 120fps 流畅度
-    #[arg(short, long, value_enum, default_value_t = RenderMode::Quadrant)]
+    /// 渲染模式，默认使用 2x3 六分块以获得最高字符分辨率
+    #[arg(short, long, value_enum, default_value_t = RenderMode::Sextant)]
     mode: RenderMode,
     /// 强行铺满终端窗口而不保持视频原始宽高比
     #[arg(long, default_value_t = false)]
